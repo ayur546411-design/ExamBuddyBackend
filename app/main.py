@@ -29,10 +29,12 @@ def create_app() -> FastAPI:
         servers=servers,
     )
 
-    # Set all CORS enabled origins
+    # CORS: only the admin dashboard (and local dev) may call the API from a browser.
+    # Configure with the CORS_ORIGINS env var (comma-separated). The mobile app is
+    # a native client, so CORS does not apply to it.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=settings.cors_origins_list,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

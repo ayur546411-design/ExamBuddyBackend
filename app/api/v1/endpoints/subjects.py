@@ -483,7 +483,7 @@ async def bulk_copy_subjects(
                 metadata_json=source_document.metadata_json if copy_in.copy_topics else None,
                 extracted_text=source_document.extracted_text if copy_in.copy_topics else None,
                 structured_json=source_document.structured_json if copy_in.copy_topics else None,
-                uploaded_by_admin=current_user.id,
+                uploaded_by_admin=None if getattr(current_user, 'is_virtual_admin', False) else current_user.id,
                 status='draft',
                 youtube_url=source_document.youtube_url if copy_in.copy_youtube else None,
                 youtube_video_id=source_document.youtube_video_id if copy_in.copy_youtube else None,

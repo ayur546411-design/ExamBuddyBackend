@@ -7,8 +7,10 @@ from typing import Optional
 
 from app.db.session import get_db
 from app.models.user import User, UserRoleEnum
+from app.models.admin_user import AdminUser
 from app.schemas.user import User as UserSchema
 from app.core.config import settings
+from app.utils.security import decode_token, ACCESS_TOKEN_TYPE
 
 router = APIRouter()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_STR}/auth/login")
@@ -20,18 +22,58 @@ async def get_current_user(token: str = Depends(oauth2_scheme), db: AsyncSession
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
-    try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        user_id: str = payload.get("sub")
-        if user_id is None:
-            raise credentials_exception
-    except jwt.JWTError:
+    # Only access tokens are accepted here; a refresh token is rejected.
+    user_id = decode_token(token, ACCESS_TOKEN_TYPE)
+    if user_id is None:
         raise credentials_exception
-        
-    user = await db.get(User, user_id)
+
+    user = await resolve_token_subject(user_id, db)
     if user is None:
         raise credentials_exception
     return user
+
+
+def _virtual_admin(subject_id: str, full_name: str) -> User:
+    """
+    In-memory admin principal for logins that have no `users` row:
+    admin_users accounts and env master admins. It is never added to the
+    session, so nothing is written for it. `is_virtual_admin` tells callers
+    not to use its id as a users.id foreign key.
+    """
+    admin = User(
+        id=subject_id,
+        full_name=full_name or "Admin",
+        hashed_password="",
+        role=UserRoleEnum.admin,
+        is_admin=True,
+        is_active=True,
+    )
+    admin.is_virtual_admin = True
+    return admin
+
+
+async def resolve_token_subject(subject_id: str, db: AsyncSession) -> Optional[User]:
+    """
+    Maps a token subject to a principal:
+      1. a row in `users` (students, legacy admins)
+      2. an active row in `admin_users` (dashboard admins)
+      3. "admin-<USERID>" for an env master admin (works even if the DB is down)
+    """
+    master_prefix = "admin-"
+    if subject_id.startswith(master_prefix):
+        master_uid = subject_id[len(master_prefix):].upper()
+        if master_uid in settings.master_admins:
+            return _virtual_admin(subject_id, f"Master Admin {master_uid}")
+
+    user = await db.get(User, subject_id)
+    if user is not None:
+        return user
+
+    admin_row = await db.get(AdminUser, subject_id)
+    if admin_row is not None and admin_row.is_active is not False:
+        return _virtual_admin(admin_row.id, admin_row.full_name)
+
+    return None
 
 
 async def optional_current_user(
@@ -41,16 +83,11 @@ async def optional_current_user(
     if credentials is None or not credentials.credentials:
         return None
 
-    token = credentials.credentials
-    try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        user_id: str = payload.get("sub")
-        if user_id is None:
-            return None
-    except jwt.JWTError:
+    user_id = decode_token(credentials.credentials, ACCESS_TOKEN_TYPE)
+    if user_id is None:
         return None
 
-    return await db.get(User, user_id)
+    return await resolve_token_subject(user_id, db)
 
 @router.get("/me", response_model=UserSchema)
 async def read_users_me(current_user: User = Depends(get_current_user)):
@@ -72,6 +109,19 @@ async def promote_current_user_to_admin(
     
     This prevents a non-admin user from promoting themselves unless they're the first admin.
     """
+    if getattr(current_user, "is_virtual_admin", False):
+        # admin_users / master admins are already admins and have no users row.
+        return {"message": "Already an admin", "user": current_user}
+
+    # Admins in the dedicated admin_users table count too. Without this check,
+    # any student could promote themselves while users-table admins were zero.
+    dashboard_admin = await db.execute(select(AdminUser.id).limit(1))
+    if dashboard_admin.first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="An admin already exists. Only admins can promote other users.",
+        )
+
     # Check if any admins already exist
     admin_check = await db.execute(
         select(User).where(

@@ -1,5 +1,6 @@
 """
-Seed script: Creates the admin_users table and inserts example admin users.
+Seed script: Creates the admin_users table and inserts admin users you type in.
+Passwords are hashed with bcrypt; nothing secret is kept in this file.
 
 Usage:
     cd Backend
@@ -21,10 +22,21 @@ from app.models.admin_user import AdminUser
 from app.utils.security import get_password_hash
 
 
-EXAMPLE_ADMINS = [
-    {"user_id": "AYU07",  "password": "5464",     "full_name": "Admin AYU07"},
-    {"user_id": "AY07FU", "password": "admin123",  "full_name": "Admin AY07FU"},
-]
+def _prompt_admins():
+    """Asks for admin accounts interactively; passwords are never stored in code."""
+    import getpass
+    admins = []
+    while True:
+        user_id = input("Admin user ID (blank to finish): ").strip().upper()
+        if not user_id:
+            break
+        password = getpass.getpass(f"Password for {user_id} (min 10 chars): ")
+        if len(password) < 10:
+            print("Too short, skipped.")
+            continue
+        full_name = input("Full name (optional): ").strip() or f"Admin {user_id}"
+        admins.append({"user_id": user_id, "password": password, "full_name": full_name})
+    return admins
 
 
 async def seed():
@@ -40,7 +52,7 @@ async def seed():
     async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     async with async_session() as session:
-        for admin in EXAMPLE_ADMINS:
+        for admin in _prompt_admins():
             result = await session.execute(
                 text("SELECT id FROM admin_users WHERE UPPER(user_id) = :uid"),
                 {"uid": admin["user_id"].upper()}
@@ -53,13 +65,13 @@ async def seed():
 
             new_admin = AdminUser(
                 user_id=admin["user_id"],
-                password=admin["password"],
+                password=get_password_hash(admin["password"]),
                 full_name=admin["full_name"],
                 is_active=True,
             )
             session.add(new_admin)
             await session.commit()
-            print(f"✅  Created admin: user_id='{admin['user_id']}', password='{admin['password']}'")
+            print(f"✅  Created admin: user_id='{admin['user_id']}' (password stored as bcrypt hash)")
 
     await engine.dispose()
     print("\n🎉 Seeding complete!")
