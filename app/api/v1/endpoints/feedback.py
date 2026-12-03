@@ -22,7 +22,7 @@ async def submit_feedback(
         raise HTTPException(status_code=400, detail="Full name and message are required.")
 
     feedback = UserFeedback(
-        user_id=current_user.id if current_user else None,
+        user_id=current_user.id if current_user and not getattr(current_user, 'is_virtual_admin', False) else None,
         full_name=payload.full_name.strip(),
         feedback_type=(payload.feedback_type or "Suggestion").strip() or "Suggestion",
         message=payload.message.strip(),

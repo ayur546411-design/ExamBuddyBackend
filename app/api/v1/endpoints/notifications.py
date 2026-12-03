@@ -51,7 +51,11 @@ async def create_notification(
     if not is_admin_user(current_user):
         raise HTTPException(status_code=403, detail="Only admins can create notifications")
 
-    target_user_id = notification_in.user_id or current_user.id
+    target_user_id = notification_in.user_id or (
+        None if getattr(current_user, "is_virtual_admin", False) else current_user.id
+    )
+    if not target_user_id:
+        raise HTTPException(status_code=400, detail="user_id is required (use /notifications/broadcast to notify everyone).")
     notification = Notification(
         user_id=target_user_id,
         title=notification_in.title,

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, ForeignKey, DateTime, JSON, Enum, Integer, Boolean
+from sqlalchemy import Column, String, ForeignKey, DateTime, JSON, Enum, Integer, Boolean, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.db.base import Base
@@ -57,3 +57,8 @@ class Document(Base):
     
     # Relationships
     subject = relationship("Subject", back_populates="documents")
+
+    __table_args__ = (
+        # Created by migration 012_doc_subject_year_index
+        Index("ix_doc_subj_year", "subject_id", "academic_year"),
+    )
