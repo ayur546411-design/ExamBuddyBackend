@@ -100,6 +100,9 @@ async def login_user(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
                 }
         except Exception as orm_err:
             logger.warning(f"AdminUser ORM query failed: {orm_err}")
+            # A failed statement aborts the Postgres transaction; roll back so
+            # the queries below can still run.
+            await db.rollback()
 
         # Fallback to direct SQL query if ORM didn't find or errored
         if not admin_record:
@@ -117,7 +120,10 @@ async def login_user(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
                             "password": str(row[2])
                         }
                         break
-                except Exception:
+                except Exception as tbl_err:
+                    logger.debug(f"[Auth] Admin lookup in {tbl_name} failed: {tbl_err}")
+                    # Same as above: clear the aborted transaction before the next try.
+                    await db.rollback()
                     continue
 
         if admin_record:
