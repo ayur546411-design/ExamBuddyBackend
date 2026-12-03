@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer, HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
 from sqlalchemy.future import select
 from jose import jwt
 from typing import Optional
@@ -11,6 +12,10 @@ from app.models.admin_user import AdminUser
 from app.schemas.user import User as UserSchema
 from app.core.config import settings
 from app.utils.security import decode_token, ACCESS_TOKEN_TYPE
+
+import logging
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_STR}/auth/login")
@@ -69,9 +74,42 @@ async def resolve_token_subject(subject_id: str, db: AsyncSession) -> Optional[U
     if user is not None:
         return user
 
-    admin_row = await db.get(AdminUser, subject_id)
-    if admin_row is not None and admin_row.is_active is not False:
-        return _virtual_admin(admin_row.id, admin_row.full_name)
+    return await _lookup_admin_user(subject_id, db)
+
+
+async def _lookup_admin_user(subject_id: str, db: AsyncSession) -> Optional[User]:
+    """
+    Finds an active admin_users row by id. The live admin_users table can
+    differ from the AdminUser model (for example a missing created_at
+    column), so the ORM lookup falls back to plain SQL that reads only the
+    columns login itself relies on. Each failed attempt is rolled back,
+    otherwise Postgres rejects every later query in the request.
+    """
+    try:
+        admin_row = await db.get(AdminUser, subject_id)
+        if admin_row is not None and admin_row.is_active is not False:
+            return _virtual_admin(admin_row.id, admin_row.full_name)
+        return None
+    except Exception as orm_err:
+        logger.warning(f"[Auth] AdminUser ORM lookup failed, using SQL fallback: {orm_err}")
+        await db.rollback()
+
+    for tbl_name in ['public.admin_users', 'public."adminUser"', 'public.adminuser']:
+        try:
+            result = await db.execute(
+                text(f"SELECT id, is_active FROM {tbl_name} WHERE id = :id LIMIT 1"),
+                {"id": subject_id},
+            )
+            row = result.first()
+        except Exception as tbl_err:
+            logger.debug(f"[Auth] Token lookup in {tbl_name} failed: {tbl_err}")
+            await db.rollback()
+            continue
+        if row is None:
+            continue
+        if row[1] is False:
+            return None
+        return _virtual_admin(str(row[0]), "Admin")
 
     return None
 
