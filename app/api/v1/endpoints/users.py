@@ -5,6 +5,7 @@ from sqlalchemy import text
 from sqlalchemy.future import select
 from jose import jwt
 from typing import Optional
+from datetime import datetime, timezone
 
 from app.db.session import get_db
 from app.models.user import User, UserRoleEnum
@@ -52,6 +53,7 @@ def _virtual_admin(subject_id: str, full_name: str) -> User:
         role=UserRoleEnum.admin,
         is_admin=True,
         is_active=True,
+        created_at=datetime.now(timezone.utc),
     )
     admin.is_virtual_admin = True
     return admin
@@ -126,6 +128,33 @@ async def optional_current_user(
         return None
 
     return await resolve_token_subject(user_id, db)
+
+@router.get("")
+@router.get("/", include_in_schema=False)
+async def list_users(
+    limit: int = 200,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Admin-only list of app users for the dashboard's Users page."""
+    from app.api.v1.endpoints.documents import is_admin_user
+    if not is_admin_user(current_user):
+        raise HTTPException(status_code=403, detail="Only admins can list users")
+    limit = max(1, min(limit, 1000))
+    result = await db.execute(select(User).order_by(User.created_at.desc()).limit(limit))
+    return [
+        {
+            "id": u.id,
+            "name": u.full_name,
+            "email": None,
+            "mobile_number": u.mobile_number,
+            "role": u.role.value if hasattr(u.role, "value") else u.role,
+            "is_active": u.is_active,
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+        }
+        for u in result.scalars().all()
+    ]
+
 
 @router.get("/me", response_model=UserSchema)
 async def read_users_me(current_user: User = Depends(get_current_user)):
