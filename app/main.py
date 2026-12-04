@@ -74,7 +74,7 @@ def create_app() -> FastAPI:
     app.add_exception_handler(Exception, general_exception_handler)
 
     # Add Routers
-    from app.api.v1.endpoints import documents, auth, schools, users, semesters, subjects, ai, notifications, feedback, public, admin_ops
+    from app.api.v1.endpoints import documents, auth, schools, users, semesters, subjects, ai, notifications, feedback, public, admin_ops, banners
     app.include_router(auth.router, prefix=settings.API_V1_STR + "/auth", tags=["auth"])
     app.include_router(users.router, prefix=settings.API_V1_STR + "/users", tags=["users"])
     app.include_router(schools.router, prefix=settings.API_V1_STR + "/schools", tags=["schools"])
@@ -85,6 +85,7 @@ def create_app() -> FastAPI:
     app.include_router(feedback.router, prefix=settings.API_V1_STR + "/feedback", tags=["feedback"])
     app.include_router(admin_ops.router, prefix=settings.API_V1_STR, tags=["admin"])
     app.include_router(ai.router, prefix=settings.API_V1_STR + "/ai", tags=["ai"])
+    app.include_router(banners.router, prefix=settings.API_V1_STR + "/banners", tags=["banners"])
     # Public CDN-cacheable read-only academic APIs (no JWT required)
     app.include_router(public.router, prefix=settings.API_V1_STR + "/public", tags=["public"])
 
