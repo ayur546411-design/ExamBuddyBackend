@@ -1,4 +1,4 @@
-from fastapi import APIRouter, UploadFile, File, Depends, HTTPException, Form, Header
+from fastapi import APIRouter, UploadFile, File, Depends, HTTPException, Form, Header, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func
 from sqlalchemy.future import select
@@ -9,7 +9,7 @@ import re
 from datetime import datetime
 from pydantic import BaseModel
 
-from app.db.session import get_db
+from app.db.session import get_db, AsyncSessionLocal
 from app.models.document import Document, DocumentTypeEnum
 from app.schemas.document import Document as DocumentSchema, DocumentUpdate
 from app.services.cloudinary_service import upload_file_to_cloudinary
@@ -1127,6 +1127,200 @@ async def repair_semester_assignments(
     logger.info(f"[Repair] Fixed {fixed} semester mismatches")
 
     return report
+
+# ── Publish / unpublish / re-process ─────────────────────────────────────────
+# The student app lists only documents whose status is "active" or "published".
+# Publishing sets "published"; unpublishing sets "draft" (hidden from the app).
+
+LIVE_STATUSES = ("active", "published")
+
+
+class PublishRequest(BaseModel):
+    force_publish_incomplete: bool = False
+
+
+async def _get_admin_document(document_id: str, db: AsyncSession, current_user: User) -> Document:
+    if not is_admin_user(current_user):
+        raise HTTPException(status_code=403, detail="Only admins can manage documents")
+    document = await db.get(Document, document_id)
+    if not document:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return document
+
+
+def _unit_count(document: Document) -> int:
+    data = document.structured_json if isinstance(document.structured_json, dict) else {}
+    units = data.get("Units")
+    return len(units) if isinstance(units, list) else 0
+
+
+@router.post("/{document_id}/publish", response_model=DocumentSchema)
+async def publish_document(
+    document_id: str,
+    payload: Optional[PublishRequest] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Make a document visible in the student app."""
+    document = await _get_admin_document(document_id, db, current_user)
+    force = bool(payload and payload.force_publish_incomplete)
+    if document.document_type == DocumentTypeEnum.syllabus and _unit_count(document) == 0 and not force:
+        raise HTTPException(
+            status_code=400,
+            detail="This syllabus has no units yet. Add units or publish with force_publish_incomplete=true.",
+        )
+    document.status = "published"
+    db.add(document)
+    await db.commit()
+    await db.refresh(document)
+    normalize_syllabus_document(document)
+    logger.info(f"[Publish] document={document_id} by admin={current_user.id} force={force}")
+    return document
+
+
+@router.post("/{document_id}/unpublish", response_model=DocumentSchema)
+async def unpublish_document(
+    document_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Hide a document from the student app (status becomes draft)."""
+    document = await _get_admin_document(document_id, db, current_user)
+    document.status = "draft"
+    db.add(document)
+    await db.commit()
+    await db.refresh(document)
+    normalize_syllabus_document(document)
+    logger.info(f"[Unpublish] document={document_id} by admin={current_user.id}")
+    return document
+
+
+def _processing_state(document: Document) -> dict:
+    meta = document.metadata_json if isinstance(document.metadata_json, dict) else {}
+    state = meta.get("processing")
+    return state if isinstance(state, dict) else {}
+
+
+async def _set_processing_state(db: AsyncSession, document: Document, **state) -> None:
+    meta = dict(document.metadata_json) if isinstance(document.metadata_json, dict) else {}
+    meta["processing"] = {**_processing_state(document), **state}
+    document.metadata_json = meta
+    db.add(document)
+    await db.commit()
+
+
+def _pick_entity(payload: dict, document: Document) -> Optional[dict]:
+    """Choose the part of a fresh extraction that belongs to this document."""
+    list_key = None
+    if document.document_type == DocumentTypeEnum.syllabus:
+        list_key = "Subjects"
+    elif document.document_type == DocumentTypeEnum.pyq:
+        list_key = "QuestionPapers"
+    if not list_key or not isinstance(payload.get(list_key), list):
+        return payload
+    entities = [e for e in payload[list_key] if isinstance(e, dict)]
+    if not entities:
+        return None
+    if len(entities) == 1:
+        return entities[0]
+    current = document.structured_json if isinstance(document.structured_json, dict) else {}
+    wanted = {
+        str(v).strip().lower()
+        for v in (current.get("Subject Name"), current.get("Subject Code"), re.sub(r"\s+(Syllabus|PYQ)$", "", document.title or "", flags=re.I))
+        if v
+    }
+    for entity in entities:
+        names = {str(entity.get(k) or "").strip().lower() for k in ("Subject Name", "Subject Code")}
+        if wanted & names:
+            return entity
+    return None
+
+
+async def _reprocess_document_task(document_id: str) -> None:
+    async with AsyncSessionLocal() as db:
+        document = await db.get(Document, document_id)
+        if not document:
+            return
+        try:
+            await _set_processing_state(db, document, status="processing", progress=10)
+            text = document.extracted_text or ""
+            if not text.strip():
+                if not document.cloudinary_url or not document.cloudinary_url.startswith("http"):
+                    raise ValueError("No source PDF is attached to this document.")
+                import httpx
+                async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+                    response = await client.get(document.cloudinary_url)
+                    response.raise_for_status()
+                text = await extract_text_from_pdf(response.content)
+                if not text.strip():
+                    raise ValueError("Could not read any text from the PDF. It may be a scanned image.")
+                document.extracted_text = text
+            await _set_processing_state(db, document, progress=40)
+
+            doc_type = document.document_type.value if hasattr(document.document_type, "value") else str(document.document_type)
+            payload = await extract_structured_data_from_pdf_text(text, doc_type)
+            if not isinstance(payload, dict) or payload.get("error"):
+                raise ValueError((payload or {}).get("error") if isinstance(payload, dict) else "AI extraction failed")
+
+            entity = _pick_entity(payload, document)
+            if entity is None:
+                raise ValueError("The AI did not return content matching this document's subject.")
+            if document.document_type == DocumentTypeEnum.syllabus:
+                entity = _normalize_syllabus_payload(entity)
+            document.structured_json = entity
+            await _set_processing_state(
+                db, document, status="completed", progress=100,
+                finished_at=datetime.utcnow().isoformat(), error_message=None,
+            )
+            logger.info(f"[Reprocess] document={document_id} completed units={_unit_count(document)}")
+        except Exception as exc:  # report the failure to the admin instead of crashing the worker
+            logger.error(f"[Reprocess] document={document_id} failed: {exc}")
+            await db.rollback()
+            document = await db.get(Document, document_id)
+            if document:
+                await _set_processing_state(
+                    db, document, status="failed", progress=100,
+                    finished_at=datetime.utcnow().isoformat(), error_message=str(exc)[:500],
+                )
+
+
+@router.post("/{document_id}/process", status_code=202)
+async def reprocess_document(
+    document_id: str,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Re-run AI extraction on a document's source PDF in the background."""
+    document = await _get_admin_document(document_id, db, current_user)
+    if _processing_state(document).get("status") in ("queued", "processing"):
+        raise HTTPException(status_code=409, detail="This document is already being processed")
+    await _set_processing_state(
+        db, document, status="queued", progress=0,
+        started_at=datetime.utcnow().isoformat(), finished_at=None, error_message=None,
+    )
+    background_tasks.add_task(_reprocess_document_task, document_id)
+    return {"document_id": document_id, "status": "queued"}
+
+
+@router.get("/{document_id}/processing-status")
+async def get_processing_status(
+    document_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Progress of the latest re-process run for a document."""
+    document = await _get_admin_document(document_id, db, current_user)
+    state = _processing_state(document)
+    return {
+        "document_id": document_id,
+        "status": state.get("status", "idle"),
+        "progress": state.get("progress", 0),
+        "started_at": state.get("started_at"),
+        "finished_at": state.get("finished_at"),
+        "error_message": state.get("error_message"),
+    }
+
 
 @router.delete("/{document_id}")
 async def delete_document(
