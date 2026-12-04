@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     # Gemini
     GEMINI_API_KEY: str = ""
 
+    # YouTube Data API v3 (video suggestions). Empty = suggest YouTube search links instead.
+    YOUTUBE_API_KEY: str = ""
+
     # Security
     SECRET_KEY: str = "SUPER_SECRET_KEY"
     ALGORITHM: str = "HS256"
