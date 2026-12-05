@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from sqlalchemy import or_, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -165,6 +165,7 @@ async def _live_count(db: AsyncSession, exclude_id: Optional[str] = None) -> int
 
 @router.get("/active", response_model=List[BannerPublic])
 async def get_active_banners(
+    response: Response,
     department_id: Optional[str] = None,
     semester_id: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
@@ -182,6 +183,8 @@ async def get_active_banners(
         else Banner.semester_id.is_(None),
     ).order_by(Banner.sort_order.asc(), Banner.created_at.desc()).limit(MAX_LIVE)
     result = await db.execute(query)
+    # Short edge cache: admin changes still show within ~2 minutes.
+    response.headers["Cache-Control"] = "public, max-age=60, s-maxage=120"
     return result.scalars().all()
 
 

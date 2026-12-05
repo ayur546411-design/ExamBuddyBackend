@@ -9,8 +9,10 @@ engine = create_async_engine(
     future=True,
     # Render runs multiple workers against Supabase's limited session pool.
     # Keep the aggregate connection count bounded across all workers.
-    pool_size=1,
-    max_overflow=0,
+    pool_size=max(1, settings.DB_POOL_SIZE),
+    max_overflow=max(0, settings.DB_MAX_OVERFLOW),
+    pool_timeout=settings.DB_POOL_TIMEOUT,
+    pool_recycle=settings.DB_POOL_RECYCLE,
     pool_pre_ping=True,
 )
 
