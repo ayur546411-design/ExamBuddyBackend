@@ -10,3 +10,4 @@ from .notification import Notification
 from .userfeedback import UserFeedback
 from .banner import Banner
 from .content_request import ContentRequest
+from .exam_timetable import ExamTimetable, ExamTimetableEntry
