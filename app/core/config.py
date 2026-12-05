@@ -44,6 +44,14 @@ class Settings(BaseSettings):
     # AdMob rewarded ad unit whose server-side verification callbacks grant extra Ask AI questions.
     ADMOB_REWARDED_AD_UNIT: str = "ca-app-pub-9841791684654529/3384620235"
 
+    # In-app update prompt. The app compares its own versionCode with these.
+    # Raise ANDROID_LATEST_VERSION_CODE after each Play Store release to show
+    # "Update available"; raise ANDROID_MIN_VERSION_CODE to require the update.
+    ANDROID_LATEST_VERSION_CODE: int = 15
+    ANDROID_LATEST_VERSION_NAME: str = "10.3.0"
+    ANDROID_MIN_VERSION_CODE: int = 0
+    ANDROID_UPDATE_MESSAGE: str = ""
+
     # Security
     SECRET_KEY: str = "SUPER_SECRET_KEY"
     ALGORITHM: str = "HS256"
