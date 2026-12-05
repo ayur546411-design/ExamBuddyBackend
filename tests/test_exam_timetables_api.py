@@ -5,6 +5,7 @@ import os
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.endpoints.users import get_current_user
@@ -161,3 +162,61 @@ async def test_tables_created_and_seeded_once_when_missing():
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+LIVE_DEPTS = [  # department rows as named on the live server
+    ("chem", "Department of Chemical Engineering", "SET-D1"),
+    ("civil", "Department of Civil Engineering", "SET-D2"),
+    ("cse", "Department of Computer Science & Engineering", "SET-D3"),
+    ("ece", "Department of Electronics and Communication Engineering", "SET-D4"),
+    ("ee", "Electrical Engineering Branch", "SET-D6"),
+    ("ipe", "Department of Industrial & Production Engineering", "SET-D7"),
+    ("it", "Department of Information Technology", "SET-D8"),
+    ("aids", "B.Tech. Artificial Intelligence & Data Science", "SET-D10"),
+    ("vfx", "B.Tech. VFX & Animation", "SET-D11"),
+    ("mech", "Department of Mechanical Engineering", "SET-D12"),
+    ("csit", "Department of Computer Science & Information Technology", "SMCS-D1"),
+    ("math", "Mathematics", "SMCS-D2"),
+]
+
+
+def test_matching_live_department_names():
+    expected = {"CHE": "chem", "CE": "civil", "CSE": "cse", "ECE": "ece", "EE": "ee", "IPE": "ipe",
+                "IT": "it", "AIDS": "aids", "AVFX": "vfx", "ME": "mech"}
+    for key, dept in expected.items():
+        assert match_department(key, LIVE_DEPTS) == dept, key
+    with open(SEED, encoding="utf-8") as fh:
+        keys = {e["branch_key"] for e in json.load(fh)["entries"]}
+    assert keys <= set(expected), keys - set(expected)
+
+
+@pytest.mark.asyncio
+async def test_unmatched_papers_get_a_department_on_startup():
+    """Papers seeded before matching understood "Department of ..." names get matched once the API starts."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        for t in (School.__table__, Department.__table__, ExamTimetable.__table__, ExamTimetableEntry.__table__):
+            await conn.run_sync(t.create)
+    Session = async_sessionmaker(engine, expire_on_commit=False)
+    async with Session() as s:
+        s.add(School(id="s1", name="SoET", code="SOET"))
+        s.add(Department(id="it", school_id="s1", name="Department of Information Technology", code="SET-D8"))
+        s.add(Department(id="other", school_id="s1", name="Department of Civil Engineering", code="SET-D2"))
+        await s.flush()
+        n = await exam_timetable_setup.seed_bundled_timetable(s)
+        from sqlalchemy import update as sa_update
+        await s.execute(sa_update(ExamTimetableEntry).values(department_id=None))  # as on the live server
+        # A paper an admin assigned by hand stays where it is.
+        first = (await s.execute(select(ExamTimetableEntry).where(ExamTimetableEntry.branch_key == "IT").limit(1))).scalar_one()
+        first.department_id = "other"
+        await s.commit()
+        assert n == 236
+
+    async with Session() as s:
+        await exam_timetable_setup.ensure_exam_tables(s)
+    async with Session() as s:
+        rows = (await s.execute(select(ExamTimetableEntry.department_id).where(ExamTimetableEntry.branch_key == "IT"))).scalars().all()
+        assert rows.count("other") == 1 and rows.count("it") == len(rows) - 1 and len(rows) > 1
+        civil = (await s.execute(select(ExamTimetableEntry.department_id).where(ExamTimetableEntry.branch_key == "CE"))).scalars().all()
+        assert set(civil) == {"other"}
+    await engine.dispose()
