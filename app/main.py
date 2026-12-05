@@ -40,6 +40,10 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    # Compress larger JSON responses so less data travels from Render to Cloudflare.
+    from fastapi.middleware.gzip import GZipMiddleware
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+
     # ── Timing + Structured Logging Middleware ──────────────────────────────
     @app.middleware("http")
     async def timing_middleware(request: Request, call_next):
@@ -74,7 +78,7 @@ def create_app() -> FastAPI:
     app.add_exception_handler(Exception, general_exception_handler)
 
     # Add Routers
-    from app.api.v1.endpoints import documents, auth, schools, users, semesters, subjects, ai, notifications, feedback, public, admin_ops, banners, pyq_insights, content_requests, video_suggestions
+    from app.api.v1.endpoints import documents, auth, schools, users, semesters, subjects, ai, notifications, feedback, public, admin_ops, banners, pyq_insights, content_requests, video_suggestions, app_version
     app.include_router(auth.router, prefix=settings.API_V1_STR + "/auth", tags=["auth"])
     app.include_router(users.router, prefix=settings.API_V1_STR + "/users", tags=["users"])
     app.include_router(schools.router, prefix=settings.API_V1_STR + "/schools", tags=["schools"])
@@ -91,6 +95,7 @@ def create_app() -> FastAPI:
     app.include_router(video_suggestions.router, prefix=settings.API_V1_STR + "/video-suggestions", tags=["video-suggestions"])
     # Public CDN-cacheable read-only academic APIs (no JWT required)
     app.include_router(public.router, prefix=settings.API_V1_STR + "/public", tags=["public"])
+    app.include_router(app_version.router, prefix=settings.API_V1_STR + "/public", tags=["public"])
 
     @app.get("/")
     async def root():
