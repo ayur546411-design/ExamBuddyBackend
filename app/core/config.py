@@ -20,6 +20,14 @@ class Settings(BaseSettings):
     SUPABASE_URL: str = ""
     SUPABASE_SERVICE_ROLE_KEY: str = ""
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"
+    # Connection pool per process. Supabase's session pooler allows ~15 clients in total,
+    # so raise these only as far as (processes x (size + overflow)) stays under that.
+    DB_POOL_SIZE: int = 1
+    DB_MAX_OVERFLOW: int = 0
+    # Seconds a request waits for a free connection before failing (instead of hanging).
+    DB_POOL_TIMEOUT: int = 15
+    # Recycle connections so ones dropped by the pooler aren't reused.
+    DB_POOL_RECYCLE: int = 300
     SUPABASE_ANON_KEY: str = ""
 
     # Cloudinary

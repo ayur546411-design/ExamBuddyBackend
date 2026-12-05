@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List
@@ -12,6 +12,9 @@ from app.api.v1.endpoints.users import get_current_user
 
 router = APIRouter()
 
+# Schools and departments rarely change: let phones and Cloudflare reuse them.
+_LIST_CACHE = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
+
 def is_admin_user(user: User) -> bool:
     role_value = getattr(user, 'role', None)
     if isinstance(role_value, str):
@@ -19,18 +22,20 @@ def is_admin_user(user: User) -> bool:
     return role_value == UserRoleEnum.admin or bool(user.is_admin)
 
 @router.get("/", response_model=List[SchoolSchema])
-async def get_schools(db: AsyncSession = Depends(get_db)):
+async def get_schools(response: Response, db: AsyncSession = Depends(get_db)):
     """
     Retrieve all active schools.
     """
+    response.headers["Cache-Control"] = _LIST_CACHE
     result = await db.execute(select(School).where(School.is_active == True))
     return result.scalars().all()
 
 @router.get("/{school_id}/departments", response_model=List[DepartmentSchema])
-async def get_departments_by_school(school_id: str, db: AsyncSession = Depends(get_db)):
+async def get_departments_by_school(school_id: str, response: Response, db: AsyncSession = Depends(get_db)):
     """
     Retrieve all active departments for a specific school.
     """
+    response.headers["Cache-Control"] = _LIST_CACHE
     result = await db.execute(
         select(Department).where(Department.school_id == school_id, Department.is_active == True)
     )
