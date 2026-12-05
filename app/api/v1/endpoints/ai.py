@@ -1,9 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Literal, Optional
 import logging
 
+from app.core.config import settings
 from app.db.session import get_db
 from app.services import ai_quota
 from app.services.gemini_service import generate_answer
@@ -41,6 +42,8 @@ class AIUsageResponse(BaseModel):
     chat: UsageBucket
     study: UsageBucket
     resets_at: str
+    # Rewarded ads: extra Ask AI questions still available today by watching an ad.
+    rewards_left: Optional[int] = None
 
 
 def _is_admin(user: User) -> bool:
@@ -54,11 +57,18 @@ def _is_admin(user: User) -> bool:
 async def ai_usage(current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """How many Ask AI requests the student has left today."""
     unlimited = _is_admin(current_user)
+    user_id = str(current_user.id)
     buckets = {}
-    for kind, limit in ai_quota.LIMITS.items():
-        n = await ai_quota.used(db, str(current_user.id), kind)
+    for kind in ai_quota.LIMITS:
+        n = await ai_quota.used(db, user_id, kind)
+        limit = await ai_quota.limit_for(db, user_id, kind)
         buckets[kind] = UsageBucket(used=n, limit=None if unlimited else limit, remaining=None if unlimited else max(limit - n, 0))
-    return AIUsageResponse(**buckets, resets_at=ai_quota.resets_at())
+    earned = await ai_quota.bonus(db, user_id, "chat")
+    return AIUsageResponse(
+        **buckets,
+        resets_at=ai_quota.resets_at(),
+        rewards_left=None if unlimited else max(ai_quota.MAX_REWARDS_PER_DAY - earned, 0),
+    )
 
 
 @router.post("/solve", response_model=AskAIResponse)
@@ -80,13 +90,18 @@ async def solve_question(
     if not unlimited:
         remaining = await ai_quota.take(db, user_id, request.purpose)
         if remaining is None:
-            limit = ai_quota.LIMITS[request.purpose]
+            limit = await ai_quota.limit_for(db, user_id, request.purpose)
             what = "free questions" if request.purpose == "chat" else "AI study sets"
+            rewards_left = None
+            if request.purpose == "chat":
+                earned = await ai_quota.bonus(db, user_id, "chat")
+                rewards_left = max(ai_quota.MAX_REWARDS_PER_DAY - earned, 0)
             raise HTTPException(status_code=429, detail={
                 "message": f"You've used all {limit} {what} for today. They reset at midnight.",
                 "remaining": 0,
                 "limit": limit,
                 "resets_at": ai_quota.resets_at(),
+                "rewards_left": rewards_left,
             })
 
     logger.info(f"[AI API] {request.purpose} request from user {user_id} (left today: {remaining})")
@@ -103,6 +118,42 @@ async def solve_question(
     return AskAIResponse(
         answer=answer,
         remaining=remaining,
-        limit=None if unlimited else ai_quota.LIMITS[request.purpose],
+        limit=None if unlimited else await ai_quota.limit_for(db, user_id, request.purpose),
         resets_at=None if unlimited else ai_quota.resets_at(),
     )
+
+
+# ── Rewarded ads ──────────────────────────────────────────────────────────────
+# AdMob calls this (server-side verification) after a student finishes a rewarded ad.
+# Set it as the SSV callback URL on the rewarded ad unit:
+#   https://api.exambuddy.info/api/v1/ai/reward/admob
+# The app passes the student's id as the SSV user_id.
+@router.get("/reward/admob")
+async def admob_reward_callback(request: Request, db: AsyncSession = Depends(get_db)):
+    from app.services import admob_ssv
+
+    raw = request.url.query
+    if not raw:  # AdMob's "Verify URL" check sends an empty request
+        return {"ok": True}
+    try:
+        valid = await admob_ssv.verify(raw)
+    except Exception as exc:
+        logger.warning(f"[AdMob SSV] verification error: {exc}")
+        raise HTTPException(status_code=503, detail="Could not verify reward")
+    if not valid:
+        raise HTTPException(status_code=403, detail="Invalid signature")
+
+    params = request.query_params
+    expected_unit = settings.ADMOB_REWARDED_AD_UNIT.rsplit("/", 1)[-1]
+    if expected_unit and params.get("ad_unit") != expected_unit:
+        logger.warning(f"[AdMob SSV] ignored reward for ad unit {params.get('ad_unit')}")
+        return {"ok": True, "granted": False}
+    user_id = params.get("user_id") or ""
+    txn = params.get("transaction_id") or ""
+    if not user_id or not txn:
+        return {"ok": True, "granted": False}
+    if not await ai_quota.claim_transaction(db, txn, user_id):
+        return {"ok": True, "granted": False, "duplicate": True}
+    total = await ai_quota.grant_bonus(db, user_id)
+    logger.info(f"[AdMob SSV] user={user_id} bonus_today={total}")
+    return {"ok": True, "granted": total is not None}

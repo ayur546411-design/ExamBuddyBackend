@@ -96,3 +96,73 @@ def test_day_and_reset_use_india_time():
     late = datetime(2026, 12, 4, 19, 0, tzinfo=timezone.utc)  # 00:30 IST on 5 Dec
     assert ai_quota.today(late) == "2026-12-05"
     assert ai_quota.resets_at(late).startswith("2026-12-06T00:00:00+05:30")
+
+
+# ── Rewarded ads (AdMob server-side verification) ────────────────────────────
+import base64
+from urllib.parse import urlencode
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from app.services import admob_ssv
+
+REWARD = "/api/v1/ai/reward/admob"
+
+
+def _signed_query(key, **params):
+    base = {
+        "ad_network": "5450213213286189855", "ad_unit": "8897188404", "custom_data": "",
+        "reward_amount": "1", "reward_item": "question", "timestamp": "1700000000000",
+        "transaction_id": "txn1", "user_id": "stu1",
+    }
+    base.update(params)
+    message = urlencode(base)
+    sig = key.sign(message.encode(), ec.ECDSA(hashes.SHA256()))
+    sig64 = base64.urlsafe_b64encode(sig).decode().rstrip("=")
+    return f"{message}&signature={sig64}&key_id=k1"
+
+
+@pytest.fixture
+def signer(monkeypatch):
+    key = ec.generate_private_key(ec.SECP256R1())
+
+    async def fake_get_key(key_id):
+        return key.public_key() if key_id == "k1" else None
+
+    monkeypatch.setattr(admob_ssv, "_get_key", fake_get_key)
+    return key
+
+
+@pytest.mark.asyncio
+async def test_rewarded_ad_adds_a_question_capped_and_deduped(client, signer, monkeypatch):
+    monkeypatch.setattr(ai_quota, "MAX_REWARDS_PER_DAY", 2)
+    for _ in range(5):
+        assert (await client.post(ASK, json={"question_text": "q"})).status_code == 200
+    r = await client.post(ASK, json={"question_text": "q"})
+    assert r.status_code == 429 and r.json()["detail"]["rewards_left"] == 2
+
+    assert (await client.get(f"{REWARD}?{_signed_query(signer)}")).json()["granted"] is True
+    # AdMob retries the same transaction: counted once
+    assert (await client.get(f"{REWARD}?{_signed_query(signer)}")).json().get("duplicate") is True
+
+    r = await client.post(ASK, json={"question_text": "q"})
+    assert r.status_code == 200 and r.json()["remaining"] == 0 and r.json()["limit"] == 6
+
+    usage = (await client.get("/api/v1/ai/usage")).json()
+    assert usage["chat"]["limit"] == 6 and usage["rewards_left"] == 1
+
+    await client.get(f"{REWARD}?{_signed_query(signer, transaction_id='txn2')}")
+    third = (await client.get(f"{REWARD}?{_signed_query(signer, transaction_id='txn3')}")).json()
+    assert third["granted"] is False          # daily cap of 2 reached
+    assert (await client.get("/api/v1/ai/usage")).json()["chat"]["limit"] == 7
+
+
+@pytest.mark.asyncio
+async def test_reward_rejects_bad_signature_and_other_ad_units(client, signer):
+    q = _signed_query(signer)
+    tampered = q.replace("user_id=stu1", "user_id=stu2")
+    assert (await client.get(f"{REWARD}?{tampered}")).status_code == 403
+    other = (await client.get(f"{REWARD}?{_signed_query(signer, ad_unit='111', transaction_id='t9')}")).json()
+    assert other["granted"] is False
+    assert (await client.get(REWARD)).json() == {"ok": True}   # AdMob's URL check

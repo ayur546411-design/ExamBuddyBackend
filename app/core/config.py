@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     # YouTube Data API v3 (video suggestions). Empty = suggest YouTube search links instead.
     YOUTUBE_API_KEY: str = ""
 
+    # AdMob rewarded ad unit whose server-side verification callbacks grant extra Ask AI questions.
+    ADMOB_REWARDED_AD_UNIT: str = "ca-app-pub-9841791684654529/8897188404"
+
     # Security
     SECRET_KEY: str = "SUPER_SECRET_KEY"
     ALGORITHM: str = "HS256"
