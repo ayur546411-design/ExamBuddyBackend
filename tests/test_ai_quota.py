@@ -112,7 +112,7 @@ REWARD = "/api/v1/ai/reward/admob"
 
 def _signed_query(key, **params):
     base = {
-        "ad_network": "5450213213286189855", "ad_unit": "8897188404", "custom_data": "",
+        "ad_network": "5450213213286189855", "ad_unit": "3384620235", "custom_data": "",
         "reward_amount": "1", "reward_item": "question", "timestamp": "1700000000000",
         "transaction_id": "txn1", "user_id": "stu1",
     }

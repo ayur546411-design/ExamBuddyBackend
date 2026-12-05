@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     YOUTUBE_API_KEY: str = ""
 
     # AdMob rewarded ad unit whose server-side verification callbacks grant extra Ask AI questions.
-    ADMOB_REWARDED_AD_UNIT: str = "ca-app-pub-9841791684654529/8897188404"
+    ADMOB_REWARDED_AD_UNIT: str = "ca-app-pub-9841791684654529/3384620235"
 
     # Security
     SECRET_KEY: str = "SUPER_SECRET_KEY"
