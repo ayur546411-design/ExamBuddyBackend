@@ -97,11 +97,12 @@ def create_app() -> FastAPI:
     app.include_router(public.router, prefix=settings.API_V1_STR + "/public", tags=["public"])
     app.include_router(app_version.router, prefix=settings.API_V1_STR + "/public", tags=["public"])
 
-    @app.get("/")
+    # HEAD is allowed so uptime monitors that send HEAD requests see "up" (not 405).
+    @app.api_route("/", methods=["GET", "HEAD"])
     async def root():
         return {"message": "Welcome to ExamBuddy API"}
 
-    @app.get("/api/health")
+    @app.api_route("/api/health", methods=["GET", "HEAD"])
     async def api_health():
         """
         Lightweight health-check endpoint for Render/UptimeRobot monitoring.
@@ -109,7 +110,7 @@ def create_app() -> FastAPI:
         """
         return {"status": "online"}
 
-    @app.get("/health")
+    @app.api_route("/health", methods=["GET", "HEAD"])
     async def health_check():
         """Lightweight health endpoint — used by mobile app to wake Render and check server status."""
         return {"status": "ok"}
