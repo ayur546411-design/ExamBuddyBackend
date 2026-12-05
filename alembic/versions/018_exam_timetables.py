@@ -30,6 +30,11 @@ SEED_FILE = os.path.join(BACKEND_ROOT, "app", "data", "exam_timetable_om516_2026
 
 
 def upgrade() -> None:
+    # The API also creates these tables at runtime (app/services/exam_timetable_setup.py),
+    # so skip whatever already exists.
+    insp = sa.inspect(op.get_bind())
+    if insp.has_table("exam_timetables") and insp.has_table("exam_timetable_entries"):
+        return
     op.create_table(
         "exam_timetables",
         sa.Column("id", sa.String(), primary_key=True),
