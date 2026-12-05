@@ -11,7 +11,7 @@ import logging
 import os
 from datetime import date
 
-from sqlalchemy import inspect, select, text
+from sqlalchemy import inspect, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.department import Department
@@ -66,6 +66,25 @@ async def seed_bundled_timetable(db: AsyncSession, published: bool = True) -> in
     return len(data["entries"])
 
 
+async def match_unassigned_entries(db: AsyncSession) -> int:
+    """Gives papers with no department one, by branch name. Never changes a paper that has one."""
+    departments = [tuple(r) for r in (await db.execute(select(Department.id, Department.name, Department.code))).all()]
+    keys = (await db.execute(
+        select(ExamTimetableEntry.branch_key).distinct().where(ExamTimetableEntry.department_id.is_(None))
+    )).scalars().all()
+    updated = 0
+    for key in keys:
+        dept_id = match_department(key, departments)
+        if dept_id:
+            res = await db.execute(
+                update(ExamTimetableEntry)
+                .where(ExamTimetableEntry.branch_key == key, ExamTimetableEntry.department_id.is_(None))
+                .values(department_id=dept_id)
+            )
+            updated += res.rowcount or 0
+    return updated
+
+
 async def ensure_exam_tables(db: AsyncSession) -> None:
     global _ready
     if _ready:
@@ -77,6 +96,11 @@ async def ensure_exam_tables(db: AsyncSession) -> None:
             await db.run_sync(_create_tables)
             added = await seed_bundled_timetable(db)
             logger.info(f"[ExamTimetable] created tables and loaded {added} papers")
+        # Once per process: papers loaded before a department existed, or before
+        # matching understood names like "Department of Information Technology".
+        matched = await match_unassigned_entries(db)
+        if matched:
+            logger.info(f"[ExamTimetable] matched {matched} papers to departments")
         await db.commit()
         _ready = True
     except Exception as exc:
