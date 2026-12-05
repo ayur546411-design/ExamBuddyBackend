@@ -31,10 +31,16 @@ from app.schemas.exam_timetable import (
     StudentExamTimetable,
 )
 from app.services.exam_timetable_matching import match_department
+from app.services.exam_timetable_setup import ensure_exam_tables
 from app.api.v1.endpoints.users import get_current_user
 from app.api.v1.endpoints.notifications import is_admin_user
 
 router = APIRouter()
+
+
+async def get_timetable_db(db: AsyncSession = Depends(get_db)) -> AsyncSession:
+    await ensure_exam_tables(db)
+    return db
 
 META_FIELDS = ("title", "reference", "session", "exam_time", "venue", "notes")
 
@@ -129,7 +135,7 @@ async def get_active_timetables(
     response: Response,
     department_id: str = Query(..., min_length=1),
     semester_number: Optional[int] = Query(None, ge=1, le=12),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_timetable_db),
 ):
     q = (
         select(ExamTimetableEntry, ExamTimetable)
@@ -161,14 +167,14 @@ async def get_active_timetables(
 # ── Admin ────────────────────────────────────────────────────────────────────
 
 @router.get("/", response_model=List[ExamTimetableSummary])
-async def list_timetables(db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def list_timetables(db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     tts = (await db.execute(select(ExamTimetable).order_by(ExamTimetable.created_at.desc()))).scalars().all()
     stats = await _summaries(db)
     return [ExamTimetableSummary(**_summary(tt, stats.get(tt.id))) for tt in tts]
 
 
 @router.post("/", response_model=ExamTimetableDetail, status_code=status.HTTP_201_CREATED)
-async def create_timetable(payload: ExamTimetableCreate, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def create_timetable(payload: ExamTimetableCreate, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     tt = ExamTimetable(**payload.model_dump())
     db.add(tt)
     await db.commit()
@@ -177,7 +183,7 @@ async def create_timetable(payload: ExamTimetableCreate, db: AsyncSession = Depe
 
 
 @router.post("/import", response_model=ExamTimetableDetail, status_code=status.HTTP_201_CREATED)
-async def import_timetable(payload: ExamTimetableImport, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def import_timetable(payload: ExamTimetableImport, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     """Create a timetable with all its papers. Departments are matched by branch when not given."""
     if not payload.entries:
         raise HTTPException(status_code=400, detail="The timetable has no papers")
@@ -197,12 +203,12 @@ async def import_timetable(payload: ExamTimetableImport, db: AsyncSession = Depe
 
 
 @router.get("/{timetable_id}", response_model=ExamTimetableDetail)
-async def get_timetable(timetable_id: str, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def get_timetable(timetable_id: str, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     return await _detail(db, await _get_timetable(db, timetable_id))
 
 
 @router.patch("/{timetable_id}", response_model=ExamTimetableDetail)
-async def update_timetable(timetable_id: str, payload: ExamTimetableUpdate, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def update_timetable(timetable_id: str, payload: ExamTimetableUpdate, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     tt = await _get_timetable(db, timetable_id)
     for key, value in payload.model_dump(exclude_unset=True).items():
         if key == "title" and not (value or "").strip():
@@ -214,7 +220,7 @@ async def update_timetable(timetable_id: str, payload: ExamTimetableUpdate, db: 
 
 
 @router.delete("/{timetable_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_timetable(timetable_id: str, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def delete_timetable(timetable_id: str, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     tt = await _get_timetable(db, timetable_id)
     await db.execute(delete(ExamTimetableEntry).where(ExamTimetableEntry.timetable_id == tt.id))
     await db.delete(tt)
@@ -223,7 +229,7 @@ async def delete_timetable(timetable_id: str, db: AsyncSession = Depends(get_db)
 
 
 @router.post("/{timetable_id}/entries", response_model=EntrySchema, status_code=status.HTTP_201_CREATED)
-async def add_entry(timetable_id: str, payload: ExamTimetableEntryCreate, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def add_entry(timetable_id: str, payload: ExamTimetableEntryCreate, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     tt = await _get_timetable(db, timetable_id)
     await _check_department(db, payload.department_id)
     data = payload.model_dump()
@@ -238,7 +244,7 @@ async def add_entry(timetable_id: str, payload: ExamTimetableEntryCreate, db: As
 
 
 @router.patch("/{timetable_id}/entries/{entry_id}", response_model=EntrySchema)
-async def update_entry(timetable_id: str, entry_id: str, payload: ExamTimetableEntryUpdate, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def update_entry(timetable_id: str, entry_id: str, payload: ExamTimetableEntryUpdate, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     entry = await db.get(ExamTimetableEntry, entry_id)
     if entry is None or entry.timetable_id != timetable_id:
         raise HTTPException(status_code=404, detail="Paper not found")
@@ -257,7 +263,7 @@ async def update_entry(timetable_id: str, entry_id: str, payload: ExamTimetableE
 
 
 @router.delete("/{timetable_id}/entries/{entry_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_entry(timetable_id: str, entry_id: str, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def delete_entry(timetable_id: str, entry_id: str, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     entry = await db.get(ExamTimetableEntry, entry_id)
     if entry is None or entry.timetable_id != timetable_id:
         raise HTTPException(status_code=404, detail="Paper not found")
@@ -269,7 +275,7 @@ async def delete_entry(timetable_id: str, entry_id: str, db: AsyncSession = Depe
 
 
 @router.put("/{timetable_id}/branches/{branch_key}", response_model=ExamTimetableDetail)
-async def assign_branch(timetable_id: str, branch_key: str, payload: BranchAssign, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def assign_branch(timetable_id: str, branch_key: str, payload: BranchAssign, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     """Point every paper of one branch at a department (or clear it with null)."""
     tt = await _get_timetable(db, timetable_id)
     await _check_department(db, payload.department_id)
@@ -287,7 +293,7 @@ async def assign_branch(timetable_id: str, branch_key: str, payload: BranchAssig
 
 
 @router.post("/{timetable_id}/rematch", response_model=ExamTimetableDetail)
-async def rematch_departments(timetable_id: str, db: AsyncSession = Depends(get_db), _: User = Depends(require_admin)):
+async def rematch_departments(timetable_id: str, db: AsyncSession = Depends(get_timetable_db), _: User = Depends(require_admin)):
     """Match papers that have no department yet, by branch name (e.g. after adding a department)."""
     tt = await _get_timetable(db, timetable_id)
     departments = await _departments(db)

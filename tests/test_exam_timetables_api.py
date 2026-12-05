@@ -14,6 +14,7 @@ from app.models.department import Department
 from app.models.exam_timetable import ExamTimetable, ExamTimetableEntry
 from app.models.school import School
 from app.models.user import UserRoleEnum
+from app.services import exam_timetable_setup
 from app.services.exam_timetable_matching import match_department
 
 SEED = os.path.join(os.path.dirname(__file__), "..", "app", "data", "exam_timetable_om516_2026.json")
@@ -31,6 +32,11 @@ class FakeUser:
         self.id = "u1"
         self.role = UserRoleEnum.admin if admin else "student"
         self.is_admin = admin
+
+
+@pytest.fixture(autouse=True)
+def _reset_setup_flag(monkeypatch):
+    monkeypatch.setattr(exam_timetable_setup, "_ready", False)
 
 
 @pytest_asyncio.fixture
@@ -119,3 +125,39 @@ async def test_publish_edit_and_branch_mapping(client):
 
     assert (await client.delete(f"{B}/{tid}")).status_code == 204
     assert (await client.get(f"{B}/")).json() == []
+
+
+@pytest.mark.asyncio
+async def test_tables_created_and_seeded_once_when_missing():
+    """The live database may not have run the migration: the API creates the tables and seeds them once."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        for t in (School.__table__, Department.__table__):
+            await conn.run_sync(t.create)
+    Session = async_sessionmaker(engine, expire_on_commit=False)
+    async with Session() as s:
+        s.add(School(id="s1", name="SoET", code="SOET"))
+        s.add(Department(id="it", school_id="s1", name="Information Technology", code="IT"))
+        await s.commit()
+
+    async def _db():
+        async with Session() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _db
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+            r = await c.get(f"{B}/active", params={"department_id": "it", "semester_number": 7})
+            assert r.status_code == 200, r.text
+            first = r.json()
+            papers = lambda body: sum(len(t["entries"]) for t in body)
+            assert first and papers(first), "seeded IT papers expected"
+            exam_timetable_setup._ready = False  # simulate a restart: must not seed again
+            r2 = await c.get(f"{B}/active", params={"department_id": "it", "semester_number": 7})
+            assert papers(r2.json()) == papers(first)
+        async with Session() as s:
+            from sqlalchemy import func, select
+            assert (await s.execute(select(func.count()).select_from(ExamTimetable))).scalar() == 1
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
