@@ -9,6 +9,7 @@ Strategy (in priority order):
 Every page is processed individually and logged.
 Empty pages are noted but never silently skipped.
 """
+import asyncio
 import io
 import logging
 
@@ -51,6 +52,13 @@ async def _extract_pages(file_bytes: bytes) -> dict:
     """
     Try pdfplumber → pypdf → PyPDF2, return {page_num: text}.
     """
+    # PDF parsing is CPU-bound and synchronous. Run it in a worker thread so the
+    # event loop keeps answering other requests (health checks, the app) while a
+    # big PDF is processed; otherwise Cloudflare sees a stalled origin (524).
+    return await asyncio.to_thread(_extract_pages_sync, file_bytes)
+
+
+def _extract_pages_sync(file_bytes: bytes) -> dict:
     # Method 1: pdfplumber (best for tables and multi-column)
     try:
         return _extract_with_pdfplumber(file_bytes)
@@ -104,7 +112,23 @@ def _extract_with_pdfplumber(file_bytes: bytes) -> dict:
             except Exception as e:
                 logger.warning(f"[PDF:pdfplumber] Page {i} failed: {e}")
                 pages[i] = ""
+            finally:
+                # Free this page's parsed layout before moving on; without this
+                # pdfplumber holds every page in memory and long PDFs hit the
+                # 512 MB limit ("Ran out of memory" on Render).
+                _release_page(page)
     return pages
+
+
+def _release_page(page) -> None:
+    for name in ("close", "flush_cache"):
+        fn = getattr(page, name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+            return
 
 
 def _extract_with_pypdf(file_bytes: bytes) -> dict:
