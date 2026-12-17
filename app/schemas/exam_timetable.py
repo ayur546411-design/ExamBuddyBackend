@@ -102,3 +102,12 @@ class StudentExamTimetable(ExamTimetableMeta):
     id: str
     updated_at: Optional[datetime] = None
     entries: List[ExamTimetableEntry]
+
+
+class ProgrammeOption(BaseModel):
+    """One programme (branch key) a student can pick, e.g. B.Pharm or M.Pharm Pharmacology."""
+    programme_key: str
+    programme_name: str
+    program: Optional[str] = None
+    semesters: List[int]
+    entry_count: int

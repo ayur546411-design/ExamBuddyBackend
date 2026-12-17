@@ -1,8 +1,13 @@
 """
 End-semester exam timetables.
 
-Public:  GET /exam-timetables/active?department_id=&semester_number=
+Public:  GET /exam-timetables/programmes?department_id=&semester_number=
+         Programmes (branch keys) with published papers in a department, for the app's picker.
+         GET /exam-timetables/active?department_id=&semester_number=&programme_key=
          Published timetables, only the given department's papers (the app's view).
+         When one department and semester holds papers for more than one programme
+         (e.g. B.Pharm and M.Pharm under Pharmacy), those papers are only returned
+         to a request that names its programme_key, so no client sees a mixed list.
 Admin:   list, import (JSON), edit details, publish/unpublish, add/edit/delete papers,
          map a branch to a department, re-run automatic department matching, delete.
 """
@@ -28,6 +33,7 @@ from app.schemas.exam_timetable import (
     ExamTimetableImport,
     ExamTimetableSummary,
     ExamTimetableUpdate,
+    ProgrammeOption,
     StudentExamTimetable,
 )
 from app.services.exam_timetable_matching import match_department
@@ -130,13 +136,7 @@ async def _detail(db: AsyncSession, tt: ExamTimetable) -> ExamTimetableDetail:
 
 # ── Public (the app) ─────────────────────────────────────────────────────────
 
-@router.get("/active", response_model=List[StudentExamTimetable])
-async def get_active_timetables(
-    response: Response,
-    department_id: str = Query(..., min_length=1),
-    semester_number: Optional[int] = Query(None, ge=1, le=12),
-    db: AsyncSession = Depends(get_timetable_db),
-):
+async def _published_entries(db: AsyncSession, department_id: str, semester_number: Optional[int]):
     q = (
         select(ExamTimetableEntry, ExamTimetable)
         .join(ExamTimetable, ExamTimetable.id == ExamTimetableEntry.timetable_id)
@@ -144,7 +144,55 @@ async def get_active_timetables(
     )
     if semester_number is not None:
         q = q.where(ExamTimetableEntry.semester_number == semester_number)
-    rows = (await db.execute(q)).all()
+    return (await db.execute(q)).all()
+
+
+def _shared_semesters(rows) -> set:
+    """Semesters in which more than one programme (branch key) has papers."""
+    keys: dict = {}
+    for entry, _ in rows:
+        keys.setdefault(entry.semester_number, set()).add(entry.branch_key)
+    return {sem for sem, k in keys.items() if len(k) > 1}
+
+
+@router.get("/programmes", response_model=List[ProgrammeOption])
+async def get_programmes(
+    response: Response,
+    department_id: str = Query(..., min_length=1),
+    semester_number: Optional[int] = Query(None, ge=1, le=12),
+    db: AsyncSession = Depends(get_timetable_db),
+):
+    """Programmes with published papers. The app asks the student to pick one when
+    more than one is listed for their semester."""
+    rows = await _published_entries(db, department_id, semester_number)
+    options: "OrderedDict[str, dict]" = OrderedDict()
+    for entry, _ in sorted(rows, key=lambda r: r[0].branch_name):
+        o = options.setdefault(entry.branch_key, {
+            "programme_key": entry.branch_key, "programme_name": entry.branch_name,
+            "program": entry.program, "semesters": set(), "entry_count": 0,
+        })
+        o["semesters"].add(entry.semester_number)
+        o["entry_count"] += 1
+    response.headers["Cache-Control"] = "public, max-age=60, s-maxage=120"
+    return [ProgrammeOption(**o | {"semesters": sorted(o["semesters"])}) for o in options.values()]
+
+
+@router.get("/active", response_model=List[StudentExamTimetable])
+async def get_active_timetables(
+    response: Response,
+    department_id: str = Query(..., min_length=1),
+    semester_number: Optional[int] = Query(None, ge=1, le=12),
+    programme_key: Optional[str] = Query(None, min_length=1),
+    db: AsyncSession = Depends(get_timetable_db),
+):
+    rows = await _published_entries(db, department_id, semester_number)
+    if programme_key is not None:
+        rows = [r for r in rows if r[0].branch_key == programme_key]
+    else:
+        # Older apps send no programme: hide semesters shared by several programmes
+        # rather than show them mixed. Single-programme departments (B.Tech) are unchanged.
+        shared = _shared_semesters(rows)
+        rows = [r for r in rows if r[0].semester_number not in shared]
 
     grouped: "OrderedDict[str, dict]" = OrderedDict()
     for entry, tt in rows:
