@@ -220,3 +220,60 @@ async def test_unmatched_papers_get_a_department_on_startup():
         civil = (await s.execute(select(ExamTimetableEntry.department_id).where(ExamTimetableEntry.branch_key == "CE"))).scalars().all()
         assert set(civil) == {"other"}
     await engine.dispose()
+
+
+def _cohort_payload():
+    """Two Pharmacy programmes sharing Semester I, plus one alone in Semester III."""
+    paper = lambda key, name, sem, day, code: {
+        "branch_key": key, "branch_name": name, "program": name.split()[0], "semester_number": sem,
+        "exam_date": f"2026-12-{day}", "course_code": code, "subject_name": code, "department_id": "d3",
+    }
+    return {
+        "timetable": {"title": "Pharmacy", "is_published": True},
+        "entries": [
+            paper("BPHARM", "B.Pharm", 1, "20", "BP101"),
+            paper("BPHARM", "B.Pharm", 1, "22", "BP102"),
+            paper("MPHARM_PCOL", "M.Pharm Pharmacology", 1, "21", "MPL101"),
+            paper("BPHARM", "B.Pharm", 3, "23", "BP301"),
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_programmes_listed_and_feed_filtered_by_programme(client):
+    assert (await client.post(f"{B}/import", json=_cohort_payload())).status_code == 201
+
+    progs = (await client.get(f"{B}/programmes", params={"department_id": "d3", "semester_number": 1})).json()
+    assert [(p["programme_key"], p["entry_count"]) for p in progs] == [("BPHARM", 2), ("MPHARM_PCOL", 1)]
+    all_progs = (await client.get(f"{B}/programmes", params={"department_id": "d3"})).json()
+    assert {p["programme_key"]: p["semesters"] for p in all_progs} == {"BPHARM": [1, 3], "MPHARM_PCOL": [1]}
+
+    codes = lambda feed: sorted(e["course_code"] for t in feed for e in t["entries"])
+    feed = (await client.get(f"{B}/active", params={"department_id": "d3", "semester_number": 1,
+                                                    "programme_key": "MPHARM_PCOL"})).json()
+    assert codes(feed) == ["MPL101"]
+    feed = (await client.get(f"{B}/active", params={"department_id": "d3", "programme_key": "BPHARM"})).json()
+    assert codes(feed) == ["BP101", "BP102", "BP301"]
+
+
+@pytest.mark.asyncio
+async def test_no_programme_never_returns_a_mixed_list(client):
+    """Older apps send no programme_key: shared semesters are hidden, the rest still shows."""
+    assert (await client.post(f"{B}/import", json=_cohort_payload())).status_code == 201
+    codes = lambda feed: sorted(e["course_code"] for t in feed for e in t["entries"])
+    assert codes((await client.get(f"{B}/active", params={"department_id": "d3"})).json()) == ["BP301"]
+    assert (await client.get(f"{B}/active", params={"department_id": "d3", "semester_number": 1})).json() == []
+
+
+@pytest.mark.asyncio
+async def test_btech_feed_unchanged_and_unpublished_programmes_hidden(client):
+    assert (await client.post(f"{B}/import", json=seed_payload())).status_code == 201
+    payload = _cohort_payload()
+    payload["timetable"]["is_published"] = False
+    assert (await client.post(f"{B}/import", json=payload)).status_code == 201
+
+    feed = (await client.get(f"{B}/active", params={"department_id": "d0", "semester_number": 5})).json()
+    assert [e["course_code"] for e in feed[0]["entries"]] == ["ITUETT1", "ITUETT2", "ITUETT3", "ITUETK3", "ITUETK4", "ITUETK7"]
+    assert [p["programme_key"] for p in (await client.get(f"{B}/programmes", params={"department_id": "d0"})).json()] == ["IT"]
+    # d3 (CSE) has B.Tech papers only; the draft Pharmacy rows stay out of both endpoints.
+    assert [p["programme_key"] for p in (await client.get(f"{B}/programmes", params={"department_id": "d3"})).json()] == ["CSE"]
