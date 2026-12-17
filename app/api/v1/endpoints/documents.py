@@ -16,6 +16,7 @@ from app.services.cloudinary_service import upload_file_to_cloudinary
 from app.services.gemini_service import extract_structured_data_from_pdf_text, _normalize_syllabus_payload
 from app.services.pdf_service import extract_text_from_pdf, extract_text_from_pdf_by_pages
 from app.api.v1.endpoints.users import get_current_user
+from app.services.elective_hub import hub_allows_department
 from app.models.user import User, UserRoleEnum
 import logging
 
@@ -385,12 +386,12 @@ async def get_document(
     if not is_admin_user(current_user) and not current_user.department_id:
         raise HTTPException(status_code=400, detail="User is not assigned to a department")
 
-    document_query = select(Document).where(Document.id == document_id)
-    if not is_admin_user(current_user):
-        document_query = document_query.where(Document.department_id == current_user.department_id)
-
-    result = await db.execute(document_query)
+    result = await db.execute(select(Document).where(Document.id == document_id))
     document = result.scalars().first()
+    if document and not is_admin_user(current_user) and document.department_id != current_user.department_id:
+        # Elective Hub students may open material from other departments.
+        if not await hub_allows_department(db, current_user, document.department_id):
+            document = None
     if not document:
         raise HTTPException(status_code=404, detail="Document not found")
     normalize_syllabus_document(document)
