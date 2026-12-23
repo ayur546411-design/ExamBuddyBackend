@@ -13,6 +13,8 @@ App (student token):
     GET    /elective-hub/my-subjects                the subjects this student added
     POST   /elective-hub/my-subjects                add one {subject_id}
     DELETE /elective-hub/my-subjects/{subject_id}   remove one
+    The app sends the student's own department as ?student_department_id=, because
+    signup keeps it on the phone and most user rows have none saved.
 Admin:
     GET    /elective-hub/admin/departments          every department with on/off and usage
     PUT    /elective-hub/admin/departments          turn it on or off {department_ids, enabled}
@@ -116,16 +118,29 @@ async def get_hub_db(db: AsyncSession = Depends(get_db)) -> AsyncSession:
     return db
 
 
+def own_department_id(
+    student_department_id: Optional[str] = Query(None, max_length=64),
+    current_user: User = Depends(get_current_user),
+) -> Optional[str]:
+    """
+    The student's own department: the one the app sends, else the one on the user row.
+    It only decides whether the Hub shows and which subjects count as "own", so it
+    is safe to take from the client. Don't use it to protect anything private.
+    """
+    return student_department_id or current_user.department_id
+
+
 async def require_hub_student(
     db: AsyncSession = Depends(get_hub_db),
     current_user: User = Depends(get_current_user),
+    own_department: Optional[str] = Depends(own_department_id),
 ) -> User:
     """The student's own department must have Elective Hub turned on. Admins always pass."""
     if is_admin_user(current_user):
         return current_user
-    if not current_user.department_id:
+    if not own_department:
         raise HTTPException(status_code=400, detail="Pick your department first")
-    if not await is_enabled(db, current_user.department_id):
+    if not await is_enabled(db, own_department):
         raise HTTPException(status_code=403, detail="Elective Hub is not available for your department yet")
     return current_user
 
@@ -205,6 +220,7 @@ async def hub_status(
 async def hub_departments(
     db: AsyncSession = Depends(get_hub_db),
     current_user: User = Depends(require_hub_student),
+    own_department: Optional[str] = Depends(own_department_id),
 ):
     """Other active departments that have at least one active subject."""
     q = (
@@ -215,8 +231,8 @@ async def hub_departments(
         .where(Department.is_active == True)  # noqa: E712
         .group_by(Department.id, Department.name, Department.code, Department.school_id, School.name)
     )
-    if current_user.department_id:
-        q = q.where(Department.id != current_user.department_id)
+    if own_department:
+        q = q.where(Department.id != own_department)
     rows = (await db.execute(q)).all()
     items = [HubDepartment(id=r[0], name=r[1], code=r[2], school_id=r[3], school_name=r[4], subject_count=r[5])
              for r in rows if r[5] > 0]
@@ -251,12 +267,13 @@ async def hub_search(
     q: str = Query(..., min_length=2, max_length=80),
     db: AsyncSession = Depends(get_hub_db),
     current_user: User = Depends(require_hub_student),
+    own_department: Optional[str] = Depends(own_department_id),
 ):
     """Subjects in other departments whose name or code matches."""
     term = f"%{q.strip()}%"
     query = _subject_query().where(or_(Subject.name.ilike(term), Subject.code.ilike(term)))
-    if current_user.department_id:
-        query = query.where(Subject.department_id != current_user.department_id)
+    if own_department:
+        query = query.where(Subject.department_id != own_department)
     rows = (await db.execute(query.order_by(Subject.name).limit(40))).all()
     return await _to_hub_subjects(db, rows, await _added_ids(db, current_user.id))
 
@@ -285,13 +302,14 @@ async def add_subject(
     body: AddSubject,
     db: AsyncSession = Depends(get_hub_db),
     current_user: User = Depends(require_hub_student),
+    own_department: Optional[str] = Depends(own_department_id),
 ):
     if getattr(current_user, "is_virtual_admin", False):
         raise HTTPException(status_code=400, detail="Admin accounts can't add subjects")
     rows = (await db.execute(_subject_query().where(Subject.id == body.subject_id))).all()
     if not rows:
         raise HTTPException(status_code=404, detail="Subject not found")
-    if current_user.department_id and rows[0][0].department_id == current_user.department_id:
+    if own_department and rows[0][0].department_id == own_department:
         raise HTTPException(status_code=400, detail="This subject is already in your own department")
 
     existing = await _added_ids(db, current_user.id)
