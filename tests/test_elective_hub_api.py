@@ -179,3 +179,35 @@ async def test_limit_on_added_subjects(client, monkeypatch):
     assert (await client.post(f"{B}/my-subjects", json={"subject_id": "acc"})).status_code == 201
     r = await client.post(f"{B}/my-subjects", json={"subject_id": "poe"})
     assert r.status_code == 400 and "up to 1" in r.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_student_without_saved_department_uses_the_one_the_app_sends(client):
+    """Signup doesn't save the department on the user row, so the app sends it."""
+    await client.put(f"{B}/admin/departments", json={"department_ids": ["bca"], "enabled": True})
+    as_student(client, "stu", None)
+    own = {"student_department_id": "bca"}
+
+    depts = await client.get(f"{B}/departments", params=own)
+    assert depts.status_code == 200 and {d["id"] for d in depts.json()} == {"com", "eng"}
+    r = await client.get(f"{B}/departments/com/subjects", params=own)
+    assert r.status_code == 200 and r.json()[0]["subjects"][0]["id"] == "acc"
+    r = await client.get(f"{B}/search", params={"q": "program", **own})
+    assert r.status_code == 200 and r.json() == []  # own department left out
+
+    assert (await client.post(f"{B}/my-subjects", params=own, json={"subject_id": "acc"})).status_code == 201
+    r = await client.post(f"{B}/my-subjects", params=own, json={"subject_id": "c"})
+    assert r.status_code == 400 and "your own department" in r.json()["detail"]
+    assert [s["id"] for s in (await client.get(f"{B}/my-subjects", params=own)).json()] == ["acc"]
+
+    # Nothing sent and nothing saved, or a department that has it off
+    assert (await client.get(f"{B}/departments")).status_code == 400
+    assert (await client.get(f"{B}/departments", params={"student_department_id": "btech"})).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_department_from_the_app_wins_over_the_saved_one(client):
+    await client.put(f"{B}/admin/departments", json={"department_ids": ["bca"], "enabled": True})
+    as_student(client, "btech-stu", "btech")
+    assert (await client.get(f"{B}/departments")).status_code == 403
+    assert (await client.get(f"{B}/departments", params={"student_department_id": "bca"})).status_code == 200
