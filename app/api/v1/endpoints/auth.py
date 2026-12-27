@@ -265,7 +265,8 @@ async def onboard_student(user_in: UserCreate, db: AsyncSession = Depends(get_db
         # Do not persist the student's campus selection in the backend user record.
         school_id=None,
         department_id=None,
-        role=user_in.role
+        # Public endpoint: never take the role from the request, or anyone could sign up as admin.
+        role=UserRoleEnum.student,
     )
     
     try:
